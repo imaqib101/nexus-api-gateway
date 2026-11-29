@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { CircuitBreaker, type CircuitBreakerOptions } from "./circuitBreaker";
 import { GatewayError, MethodNotAllowedError, NexusGateway, RateLimitError, type RouteRule } from "./gateway";
 import { Metrics } from "./metrics";
+import { ResponseCache, type ResponseCacheOptions } from "./cache";
 
 export interface ProxyServerOptions {
   gateway: NexusGateway;
@@ -25,6 +26,8 @@ export interface ProxyServerOptions {
    * Default: "x-request-id"
    */
   requestIdHeader?: string | false;
+  /** Response cache instance or configuration options. */
+  cache?: ResponseCache | ResponseCacheOptions | boolean;
 }
 
 export const ADMIN_PREFIX = "/_nexus";
@@ -46,6 +49,7 @@ export class ProxyServer {
   private readonly requestTimeoutMs: number;
   private readonly requestIdHeader: string | false;
   readonly metrics: Metrics;
+  readonly cache?: ResponseCache;
 
   constructor(private options: ProxyServerOptions) {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
@@ -56,6 +60,13 @@ export class ProxyServer {
           ? options.requestIdHeader.toLowerCase()
           : "x-request-id";
     this.metrics = options.metrics ?? new Metrics();
+    if (options.cache instanceof ResponseCache) {
+      this.cache = options.cache;
+    } else if (options.cache === true) {
+      this.cache = new ResponseCache();
+    } else if (typeof options.cache === "object" && options.cache !== null) {
+      this.cache = new ResponseCache(options.cache);
+    }
     this.server = http.createServer((req, res) => this.handle(req, res));
   }
 
@@ -130,7 +141,51 @@ export class ProxyServer {
     }
 
     const upstreamPath = route ? this.options.gateway.rewritePath(rawUrl, route) : rawUrl;
-    this.forward(req, res, target, upstreamPath, clientIp, breaker, record, route, requestId);
+
+    // Response caching check
+    const method = req.method ?? "GET";
+    const routeCache = route?.cache;
+    const isCacheEligible = Boolean(this.cache && routeCache && (method === "GET" || method === "HEAD"));
+    let cacheKey: string | undefined;
+
+    if (isCacheEligible && this.cache) {
+      let varyRecord: Record<string, string | undefined> | undefined;
+      if (typeof routeCache === "object" && Array.isArray(routeCache.varyHeaders)) {
+        varyRecord = {};
+        for (const name of routeCache.varyHeaders) {
+          const val = req.headers[name.toLowerCase()];
+          varyRecord[name.toLowerCase()] = Array.isArray(val) ? val.join(",") : val;
+        }
+      }
+      cacheKey = ResponseCache.buildKey(method, rawUrl, varyRecord);
+      const cached = this.cache.get(cacheKey);
+
+      if (cached.hit && cached.entry) {
+        record(cached.entry.statusCode, target);
+        const headers: Record<string, string | string[]> = {
+          ...cached.entry.headers,
+          "x-cache": "HIT",
+          age: String(cached.ageSeconds ?? 0)
+        };
+        if (this.requestIdHeader && requestId) {
+          headers[this.requestIdHeader] = requestId;
+        }
+        if (route?.responseHeaders) {
+          for (const [k, v] of Object.entries(route.responseHeaders)) {
+            headers[k.toLowerCase()] = v;
+          }
+        }
+        res.writeHead(cached.entry.statusCode, headers);
+        if (method !== "HEAD") {
+          res.end(cached.entry.body);
+        } else {
+          res.end();
+        }
+        return;
+      }
+    }
+
+    this.forward(req, res, target, upstreamPath, clientIp, breaker, record, route, requestId, cacheKey);
   }
 
   private handleAdmin(rawUrl: string, res: http.ServerResponse, requestId?: string): void {
@@ -141,6 +196,14 @@ export class ProxyServer {
 
     if (path === ADMIN_PREFIX + "/health") {
       return this.sendJson(res, 200, { status: "ok", routes: gw.getRoutes().length }, adminHeaders);
+    }
+    if (path === ADMIN_PREFIX + "/cache") {
+      const stats = this.cache ? this.cache.stats() : null;
+      return this.sendJson(res, 200, { enabled: Boolean(this.cache), stats }, adminHeaders);
+    }
+    if (path === ADMIN_PREFIX + "/cache/clear") {
+      if (this.cache) this.cache.clear();
+      return this.sendJson(res, 200, { status: "ok", cleared: true }, adminHeaders);
     }
     if (path === ADMIN_PREFIX + "/metrics") {
       const targets = new Set<string>();
@@ -171,7 +234,8 @@ export class ProxyServer {
     breaker: CircuitBreaker,
     record: (status: number, target?: string) => void,
     route?: RouteRule,
-    requestId?: string
+    requestId?: string,
+    cacheKey?: string
   ): void {
     const gw = this.options.gateway;
     const base = new URL(target);
@@ -235,10 +299,36 @@ export class ProxyServer {
         if (this.requestIdHeader && requestId) {
           outHeaders[this.requestIdHeader] = requestId;
         }
+        if (cacheKey) {
+          outHeaders["x-cache"] = "MISS";
+        }
         record(upRes.statusCode ?? 502, target);
         res.writeHead(upRes.statusCode ?? 502, outHeaders);
+
+        const chunks: Buffer[] = [];
+        if (cacheKey && this.cache) {
+          upRes.on("data", (chunk: Buffer) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+        }
+
         upRes.pipe(res);
-        upRes.on("end", () => settle((upRes.statusCode ?? 502) < 500));
+        upRes.on("end", () => {
+          settle((upRes.statusCode ?? 502) < 500);
+          if (cacheKey && this.cache) {
+            const bodyBuffer = Buffer.concat(chunks);
+            const ttlMs = typeof route?.cache === "object" ? route.cache.ttlMs : undefined;
+            this.cache.set(
+              cacheKey,
+              {
+                statusCode: upRes.statusCode ?? 200,
+                headers: upRes.headers as Record<string, string | string[]>,
+                body: bodyBuffer
+              },
+              ttlMs
+            );
+          }
+        });
         upRes.on("error", () => {
           settle(false);
           res.destroy();

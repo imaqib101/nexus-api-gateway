@@ -196,6 +196,31 @@ if (result.state === "in-progress") {
 
 ---
 
+## ⚡ High-Performance Response Caching
+
+Integrated LRU Response Caching for idempotent and read-heavy routes:
+- **Zero-overhead Cache Hits:** Returns cached responses with `x-cache: HIT` and standard RFC `Age` header, bypassing upstream calls.
+- **Cache-Control Aware:** Respects `no-store`, `private`, `max-age`, and route-level custom TTLs.
+- **Admin Inspection & Flush:** `GET /_nexus/cache` for hit-rates and stats, `POST /_nexus/cache/clear` for instant cache invalidation.
+
+```typescript
+import { NexusGateway, ProxyServer } from "nexus-api-gateway";
+
+const gateway = new NexusGateway();
+gateway.addRoute({
+  pathPrefix: "/api/products",
+  targets: ["http://products-service:3000"],
+  cache: { ttlMs: 60_000, varyHeaders: ["accept-encoding"] },
+});
+
+const proxy = new ProxyServer({
+  gateway,
+  cache: true, // Enables proxy response cache
+});
+```
+
+---
+
 ## 🧪 Testing
 
 ```bash

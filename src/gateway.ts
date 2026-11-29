@@ -33,6 +33,7 @@ export interface RouteRule {
   responseHeaders?: Record<string, string>;
   timeoutMs?: number;
   methods?: string[];
+  cache?: boolean | { ttlMs?: number; varyHeaders?: string[] };
 }
 
 export class GatewayError extends Error {
