@@ -8,3 +8,4 @@ export * from "./config";
 export * from "./healthChecker";
 export * from "./idempotency";
 export * from "./cache";
+export * from "./coalescer";
