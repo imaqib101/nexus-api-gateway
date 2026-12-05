@@ -9,3 +9,5 @@ export * from "./healthChecker";
 export * from "./idempotency";
 export * from "./cache";
 export * from "./coalescer";
+export * from "./retry";
+

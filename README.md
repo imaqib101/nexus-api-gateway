@@ -221,6 +221,35 @@ const proxy = new ProxyServer({
 
 ---
 
+## 🔁 Resilient Retry Policy & Backoff
+
+Built-in upstream retry executor with exponential backoff, jitter strategies, and retry budget protection:
+- **Jitter Algorithms:** Mitigates thundering herd via `full`, `equal`, or `decorrelated` jitter.
+- **Smart Fault Classification:** Automatically retries transient network faults (`ECONNRESET`, `ETIMEDOUT`, `ECONNREFUSED`) and retryable HTTP statuses (`502`, `503`, `504`, `429`).
+- **Retry Budget:** Prevents retry storms by capping retry ratios (e.g., max 20% of traffic).
+
+```typescript
+import { RetryExecutor, withRetry } from "nexus-api-gateway";
+
+const executor = new RetryExecutor({
+  maxRetries: 3,
+  initialDelayMs: 100,
+  maxDelayMs: 2000,
+  jitter: "full",
+  retryBudgetRatio: 0.2, // Max 20% retries to avoid cascading failure
+  onRetry: (attempt, delayMs, err) => {
+    console.warn(`Retry attempt ${attempt} in ${delayMs}ms due to:`, err);
+  },
+});
+
+const response = await executor.execute(async (attempt) => {
+  return await fetch("http://upstream-microservice:8080/data");
+});
+```
+
+
+---
+
 ## 🧪 Testing
 
 ```bash
